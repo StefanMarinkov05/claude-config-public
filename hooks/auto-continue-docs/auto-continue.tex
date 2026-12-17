@@ -1,0 +1,144 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{codebg}{HTML}{FFFFFF}
+\definecolor{coderule}{HTML}{B8BEC8}
+\definecolor{accent}{HTML}{3B5B92}
+\lstset{basicstyle=\ttfamily\footnotesize, backgroundcolor=\color{codebg}, frame=single,
+  rulecolor=\color{coderule}, breaklines=true, columns=fullflexible, keepspaces=true,
+  showstringspaces=false, upquote=true, xleftmargin=4pt, xrightmargin=4pt}
+\setlist{nosep, leftmargin=1.4em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\newcommand{\cmd}[1]{\texttt{#1}}
+
+\title{\textbf{Auto-continue after Claude Code API errors}\\[2pt]\large How it works, and how to rebuild it}
+\author{}
+\date{Verified 2026-11-11 \textperiodcentered{} Claude Code 2.1.322 \textperiodcentered{} tmux 3.6 \textperiodcentered{} Ubuntu, GNOME on Wayland}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\section*{The problem}
+Sometimes a Claude Code reply dies halfway with
+\emph{``API Error: Connection lost mid-response. The response above may be incomplete.''}
+Claude then waits until someone types \cmd{continue}. This setup does that typing automatically,
+as soon as the API is reachable again.
+
+\section*{Two kinds of failure}
+\begin{tabularx}{\linewidth}{@{}p{0.43\linewidth}X@{}}
+\toprule
+\textbf{Message} & \textbf{Who handles it} \\ \midrule
+\emph{Waiting for API response \textperiodcentered{} will retry in 2m 5s} &
+Claude Code itself. The request failed before any reply arrived, so it retries on its own. \\
+\emph{API Error: Connection lost mid-response \ldots} &
+Nobody by default. Part of the reply had arrived, so the turn ends. \textbf{This setup handles it.} \\
+\bottomrule
+\end{tabularx}
+
+\section*{Why it is built this way}
+\begin{itemize}
+\item Claude Code runs a \textbf{StopFailure} hook when an API error ends a turn. It is
+  \emph{fire-and-forget}: Claude ignores its output, so a hook cannot tell Claude to continue.
+  The usual \cmd{Stop}-hook trick does not work either, because \cmd{Stop} does not fire on API errors.
+\item The only way left is to \textbf{type} \cmd{continue} into Claude's terminal. On Wayland,
+  \cmd{xdotool} cannot do that, but \textbf{tmux} can: \cmd{tmux send-keys -t <pane>} types into
+  one specific pane, and a program running in tmux knows its own pane from \cmd{\$TMUX\_PANE}.
+\item So Claude must always be started \textbf{inside tmux}. Every launcher does this.
+\end{itemize}
+
+\section*{The algorithm}
+\begin{center}
+\begin{tikzpicture}[node distance=2.6mm and 6mm, font=\scriptsize,
+  box/.style={draw=accent, rounded corners=2pt, align=center, inner sep=4pt, text width=37mm},
+  dec/.style={draw=accent, diamond, aspect=2.4, align=center, inner sep=1pt, text width=27mm},
+  stop/.style={draw=gray, rounded corners=2pt, align=center, inner sep=3pt, text width=36mm, text=gray!30!black},
+  ar/.style={-{Stealth[length=2mm]}, accent}]
+\node[box] (a) {Turn ends with an API error\\ \textbf{StopFailure} hook runs};
+\node[box, below=of a] (log) {Write error code and pane to the log};
+\node[dec, below=of log] (t) {Error temporary?\\{\scriptsize unknown, server\_error, overloaded}};
+\node[stop, right=of t] (x1) {Stop. Auth, billing or rate limits won't fix themselves};
+\node[dec, below=of t] (c) {Under 5 tries\\in 15 min?};
+\node[stop, right=of c] (x2) {Notify ``gave up''. Prevents endless loops};
+\node[dec, below=of c] (m) {Inside tmux?};
+\node[stop, right=of m] (x3) {Notify ``type continue''};
+\node[box, below=of m] (w) {In the background: wait 5, 10, 20, 40, 60, 60\ldots{} s\\until api.anthropic.com answers};
+\node[box, below=of w] (k) {\cmd{tmux send-keys} \cmd{continue} + Enter\\into Claude's pane};
+\draw[ar] (a)--(log); \draw[ar] (log)--(t);
+\draw[ar] (t)--node[left]{yes}(c); \draw[ar] (t)--node[above]{no}(x1);
+\draw[ar] (c)--node[left]{yes}(m); \draw[ar] (c)--node[above]{no}(x2);
+\draw[ar] (m)--node[left]{yes}(w); \draw[ar] (m)--node[above]{no}(x3);
+\draw[ar] (w)--(k);
+\end{tikzpicture}
+\end{center}
+The hook only starts the waiting job and returns at once, because hooks have a time limit. The try
+counter is a file holding one timestamp per attempt for each session, and entries older than 15
+minutes are dropped.
+
+\section*{Starting Claude inside tmux}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+\textbf{How you start it} & \textbf{Where it's defined} \\ \midrule
+\cmd{ic}, \cmd{iclaude}, \cmd{iClaude}, \cmd{infinityclaude} & \cmd{\textasciitilde/.local/bin/iclaude} (the others link to it) \\
+Dock icon ``Claude Code'' & \cmd{\textasciitilde/.local/share/applications/claude-terminal.desktop} \\
+Zarathustra Hub (resume / new chat) & \cmd{kernel/tools/hub/index.py}, function \cmd{\_in\_tmux} \\
+\bottomrule
+\end{tabularx}
+
+All of them run the same tmux command:
+\begin{lstlisting}
+env -u TMUX tmux new-session -c <folder> -- <claude ...> ";" set-option destroy-unattached on
+\end{lstlisting}
+\begin{itemize}
+\item \textbf{\cmd{destroy-unattached on}}: closing the terminal ends Claude. Without it, Claude
+  keeps running invisibly, and the Hub refuses to reopen the chat (``Already open in a terminal'').
+\item \textbf{\cmd{env -u TMUX}}: lets tmux start even when launched from inside another tmux session.
+\item \textbf{\cmd{";"}}: tmux's command separator, so the option applies to the new session.
+\end{itemize}
+
+\section*{Everyday use and troubleshooting}
+\begin{itemize}
+\item Start with \cmd{ic} (same options as \cmd{claude}, e.g.\ \cmd{ic --resume}). Plain \cmd{claude}
+  only gets a desktop notification on an API error.
+\item Log: \cmd{\$XDG\_RUNTIME\_DIR/claude-autocontinue.log}. If a connection drop isn't
+  handled, read its \cmd{err=} code and add that code to the \cmd{case} line of the hook.
+\item \cmd{tmux ls} should be empty once all Claude tabs are closed. Get a leftover session back
+  with \cmd{tmux attach -t N}, or end it with \cmd{tmux kill-session -t N}.
+\item To scroll in tmux, press \cmd{Ctrl+b [}, then the arrow keys, then \cmd{q}.
+\item To rebuild on a new system, give Claude \cmd{NEW-OS-SETUP.md} from this folder. It contains
+  every file and every test.
+\end{itemize}
+
+\bigskip
+\appendix
+\section*{Appendix: source code (as installed when this PDF was built)}
+\subsection*{\texttt{\textasciitilde/.claude/hooks/auto-continue-on-api-error.sh}}
+\lstinputlisting[language=bash]{/home/azis/.claude/hooks/auto-continue-on-api-error.sh}
+\subsection*{\texttt{\textasciitilde/.local/bin/iclaude}}
+\lstinputlisting[language=bash]{/home/azis/.local/bin/iclaude}
+\subsection*{Hook registration in \texttt{\textasciitilde/.claude/settings.json}}
+\begin{lstlisting}
+"StopFailure": [
+  { "matcher": "*",
+    "hooks": [ { "type": "command",
+                 "command": "/home/azis/.claude/hooks/auto-continue-on-api-error.sh",
+                 "timeout": 10 } ] }
+]
+\end{lstlisting}
+\subsection*{Dock launcher \texttt{Exec} line}
+\begin{lstlisting}
+Exec=ptyxis --new-window --working-directory=/home/azis -- env -u TMUX tmux new-session -c /home/azis -- bash -ic "/home/azis/.local/bin/claude; exec bash" ";" set-option destroy-unattached on
+\end{lstlisting}
+\end{document}
